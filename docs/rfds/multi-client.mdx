@@ -1,0 +1,177 @@
+---
+title: "Multi-Client Support with Echo Capability"
+---
+
+Author(s): [denofevil](https://github.com/denofevil)
+
+## Elevator pitch
+
+This RFD proposes adding a new `multiClient` capability to the Agent Client Protocol that enables agents to support multiple concurrent clients. When enabled, the agent broadcasts each prompt to all connected clients via an `echo` session update, allowing all clients to stay synchronized with the conversation.
+
+Key changes:
+- New `multiClient` agent capability advertised during initialization
+- New `echo` session update type broadcast to all connected clients after receiving a prompt
+
+## Status quo
+
+Currently, the Agent Client Protocol assumes a 1:1 relationship between a client and an agent. The protocol flow is:
+
+1. Client sends `session/prompt` with user message
+2. Agent processes and sends `session/update` notifications
+3. Agent responds to `session/prompt` with a stop reason
+
+This works well for single-client scenarios, but presents challenges when multiple clients need to interact with the same agent instance:
+
+- **No prompt visibility**: When one client sends a prompt, other connected clients have no way to know what was sent. They only see the agent's response via `session/update` notifications, but lack context about what triggered it.
+
+## What we propose to do about it
+
+We propose adding an optional `multiClient` capability that agents can advertise during initialization. When this capability is enabled:
+
+1. **New Agent Capability**: Agents advertise `multiClient: true` in their `agentCapabilities` during initialization
+2. **Echo Session Update**: After receiving a `session/prompt`, the agent broadcasts a `session/update` notification with update type `echo` to all connected clients, containing:
+   - The original prompt content
+   - A unique message ID
+
+### Capability Advertisement
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 0,
+  "result": {
+    "protocolVersion": 1,
+    "agentCapabilities": {
+      "multiClient": true
+    }
+  }
+}
+```
+
+### Echo Session Update Schema
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "session/update",
+  "params": {
+    "sessionId": "sess_abc123def456",
+    "update": {
+      "sessionUpdate": "echo",
+      "messageId": "msg_xyz789",
+      "prompt": [
+        {
+          "type": "text",
+          "text": "Can you analyze this code?"
+        }
+      ]
+    }
+  }
+}
+```
+
+## Shiny future
+
+Once this capability is implemented:
+
+- **Multi-client architectures**: Multiple IDE instances, web interfaces, or automated systems can share a single agent instance while all staying synchronized with the conversation
+- **Collaborative workflows**: Team members can observe and participate in the same agent session from different clients
+
+Example flow with multiple clients:
+
+```mermaid
+sequenceDiagram
+    participant Client1
+    participant Client2
+    participant Agent
+
+    Client1->>Agent: session/prompt (prompt A)
+    Agent->>Client1: session/update (echo, messageId: msg_001, prompt A)
+    Agent->>Client2: session/update (echo, messageId: msg_001, prompt A)
+    Agent->>Client1: session/update (agent_message_chunk)
+    Agent->>Client2: session/update (agent_message_chunk)
+    Agent-->>Client1: session/prompt response
+
+    Client2->>Agent: session/prompt (prompt B)
+    Agent->>Client1: session/update (echo, messageId: msg_002, prompt B)
+    Agent->>Client2: session/update (echo, messageId: msg_002, prompt B)
+    Agent->>Client1: session/update (agent_message_chunk)
+    Agent->>Client2: session/update (agent_message_chunk)
+    Agent-->>Client2: session/prompt response
+```
+
+## Implementation details and plan
+
+### Phase 1: Schema Updates
+
+Add the following to the protocol schema:
+
+#### MultiClientCapability
+
+```typescript
+interface AgentCapabilities {
+  // ... existing capabilities
+  multiClient?: boolean;
+}
+```
+
+#### EchoSessionUpdate
+
+Add a new variant to the `SessionUpdate` union type:
+
+```typescript
+type MessageId = string;
+
+interface EchoSessionUpdate {
+  sessionUpdate: "echo";
+  _meta?: Record<string, unknown>;
+  messageId: MessageId;
+  prompt: ContentBlock[];
+}
+
+// SessionUpdate becomes:
+type SessionUpdate =
+  | AgentMessageChunkSessionUpdate
+  | ToolCallSessionUpdate
+  | ToolCallUpdateSessionUpdate
+  | PlanSessionUpdate
+  | CommandsSessionUpdate
+  | ModeSessionUpdate
+  | EchoSessionUpdate;  // New variant
+```
+
+### Phase 2: Agent Implementation
+
+1. Agents supporting multi-client scenarios advertise `multiClient: true`
+2. Upon receiving `session/prompt`:
+   - Generate a unique `messageId` (e.g., UUID or monotonic counter)
+   - Broadcast `session/update` with `sessionUpdate: "echo"`, the message ID, and prompt content to all connected clients
+
+### Phase 3: Client Implementation
+
+1. Clients check for `multiClient` capability during initialization
+2. When capability is present, clients listen for `session/update` with `sessionUpdate: "echo"` to see prompts sent by other clients
+
+## Frequently asked questions
+
+### Why use a session update instead of a separate notification?
+
+Using `session/update` with a new `echo` update type is more consistent with existing patterns. The protocol already uses `session/update` to broadcast information to clients (agent messages, tool calls, etc.), so adding another update type follows the established design.
+
+### What alternative approaches did you consider, and why did you settle on this one?
+
+1. **Separate `session/echo` notification**: We considered a dedicated notification method, but using `session/update` with a new update type is more consistent with existing patterns and requires less implementation effort
+2. **Mandatory multi-client for all agents**: Making multi-client mandatory would break backward compatibility; an optional capability preserves existing behavior
+
+### How should message IDs be formatted?
+
+The protocol does not mandate a specific format. Implementations MAY use:
+- UUIDs (e.g., `msg_550e8400-e29b-41d4-a716-446655440000`)
+- Monotonic counters with prefixes (e.g., `msg_001`, `msg_002`)
+- Session-scoped identifiers (e.g., `sess_abc123:msg_001`)
+
+Implementations SHOULD ensure IDs are unique within the agent's lifetime.
+
+## Revision history
+
+- Initial draft: Proposed multiClient capability for multi-client support
